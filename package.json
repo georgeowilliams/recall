@@ -1,0 +1,21 @@
+{
+  "name": "recall",
+  "version": "0.2.0",
+  "private": true,
+  "description": "A Node.js memory-practice app with Kim\u2019s game, Leitner reviews and closed-book recall.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "dev": "node --env-file-if-exists=.env --watch server.mjs",
+    "check": "node --check server.mjs && node --check ai/http.mjs && node --check ai/text.mjs && node --check ai/images.mjs && node --check public/app.js && node --check public/engine.js && node --check public/ai-client.js && node --check scripts/evaluate-ai.mjs",
+    "test": "node --test",
+    "eval:ai": "node --env-file-if-exists=.env scripts/evaluate-ai.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/georgeowilliams/recall.git"
+  }
+}

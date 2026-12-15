@@ -13,6 +13,11 @@ function providers(overrides = {}) {
       info: () => ({ enabled: true, provider: 'fixture', model: 'fixture-text' }),
       assessCard: async () => ({ kind: 'card', verdict: 'correct' }),
       assessBlurt: async () => ({ kind: 'blurt', verdict: 'partial' }),
+      settings: () => ({ provider: 'ollama', url: 'http://127.0.0.1:11434', model: 'fixture-text', saved: false, error: '' }),
+      listModels: async () => ({ models: [{ name: 'fixture-text' }] }),
+      connect: async () => ({ text: { configured: true, model: 'fixture-text' } }),
+      generateCards: async () => ({ kind: 'cards', cards: [{ question: 'What colour?', answer: 'Blue.', sourceQuote: '' }] }),
+      generateBlurt: async () => ({ kind: 'blurt', title: 'A blue cup', source: 'The cup is blue.' }),
       ...overrides.textAI,
     },
     imageAI: {
@@ -77,6 +82,80 @@ test('AI status and assessments use injected providers and forward only their al
     { kind: 'blurt', input: { source: 'The cup is blue.', userAnswer: 'A blue cup.' } },
   ]);
   assert.ok(calls.every(call => call.signal instanceof AbortSignal));
+});
+
+test('connection setup and generation have explicit routes and only forward their documented fields', async t => {
+  const calls = [];
+  const settings = { provider: 'ollama', url: 'http://127.0.0.1:11434', model: 'local-model', saved: true, error: '' };
+  const generation = { kind: 'cards', title: 'Garden', cards: [{ question: 'How many planters?', answer: 'Three.', sourceQuote: '' }] };
+  const { request } = await fixture(t, { textAI: {
+    settings: () => settings,
+    listModels: async (input, options) => { calls.push(['models', input, options.signal]); return { models: [{ name: 'local-model' }] }; },
+    connect: async (input, options) => { calls.push(['connect', input, options.signal]); return { settings, text: { configured: true }, latencyMs: 12 }; },
+    generateCards: async (input, options) => { calls.push(['cards', input, options.signal]); return generation; },
+    generateBlurt: async (input, options) => { calls.push(['blurt', input, options.signal]); return { kind: 'blurt', title: 'Garden', source: 'Three planters.' }; },
+  } });
+  const configured = await request('/api/ai/settings');
+  assert.deepEqual(await configured.json(), { settings });
+  const head = await request('/api/ai/settings', { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+  const models = await request('/api/ai/models', post({ url: settings.url, model: 'ignored', apiKey: 'ignored' }));
+  assert.deepEqual(await models.json(), { models: [{ name: 'local-model' }] });
+  const connected = await request('/api/ai/connect', post({ url: settings.url, model: 'local-model', apiKey: 'ignored', provider: 'ignored' }));
+  assert.equal(connected.status, 200);
+  assert.deepEqual((await connected.json()).settings, settings);
+  const cards = await request('/api/ai/generate-cards', post({ topic: 'Garden', source: '', difficulty: 'beginner', count: 1, model: 'ignored', url: 'https://outside.example/' }));
+  assert.deepEqual(await cards.json(), { generation });
+  const blurt = await request('/api/ai/generate-blurt', post({ topic: '', source: 'Three planters.', difficulty: 'intermediate', count: 10, model: 'ignored' }));
+  assert.equal((await blurt.json()).generation.source, 'Three planters.');
+  assert.deepEqual(calls.map(([kind, input]) => [kind, input]), [
+    ['models', { url: settings.url }],
+    ['connect', { url: settings.url, model: 'local-model' }],
+    ['cards', { topic: 'Garden', source: '', difficulty: 'beginner', count: 1 }],
+    ['blurt', { topic: '', source: 'Three planters.', difficulty: 'intermediate' }],
+  ]);
+  assert.ok(calls.every(([, , signal]) => signal instanceof AbortSignal));
+});
+
+test('connection and generation require deliberate same-origin JSON writes', async t => {
+  let calls = 0;
+  const invoked = async () => { calls++; return {}; };
+  const { request } = await fixture(t, { textAI: {
+    listModels: invoked, connect: invoked, generateCards: invoked, generateBlurt: invoked,
+  } });
+  for (const path of ['/api/ai/models', '/api/ai/connect', '/api/ai/generate-cards', '/api/ai/generate-blurt']) {
+    const get = await request(path);
+    assert.equal(get.status, 405, path);
+    assert.equal(get.headers.get('allow'), 'POST', path);
+    assert.equal((await request(path, post({}, { 'content-type': 'application/json' }))).status, 403, path);
+    assert.equal((await request(path, post({}, { ...writeHeaders, origin: 'https://outside.example' }))).status, 403, path);
+    assert.equal((await request(path, { method: 'POST', headers: writeHeaders, body: '{' })).status, 400, path);
+  }
+  assert.equal(calls, 0);
+});
+
+test('generation shares the inference slot with connection changes and assessments, and releases it on failure', async t => {
+  let entered;
+  let release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const pending = new Promise(resolve => { release = resolve; });
+  let connections = 0;
+  const { request } = await fixture(t, { textAI: {
+    generateCards: async () => { entered(); await pending; throw Object.assign(new Error('Generated cards could not be checked.'), { statusCode: 502 }); },
+    connect: async () => { connections++; return { text: { configured: true } }; },
+  } });
+  const generation = request('/api/ai/generate-cards', post({}));
+  try {
+    await started;
+    for (const path of ['/api/ai/connect', '/api/ai/assess-card', '/api/ai/generate-blurt']) {
+      assert.equal((await request(path, post({}))).status, 429, path);
+    }
+    assert.equal(connections, 0);
+  } finally { release(); }
+  assert.equal((await generation).status, 502);
+  assert.equal((await request('/api/ai/connect', post({}))).status, 200);
+  assert.equal(connections, 1);
 });
 
 test('image pack jobs and cached image reads preserve route, content and HEAD semantics', async t => {

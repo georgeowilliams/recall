@@ -1,6 +1,6 @@
 # Recall
 
-A Node.js app for a small daily memory practice: **Kim’s game**, **Leitner card reviews**, and **closed-book recall**. The responsive interface works in a desktop or phone browser. Optional local AI can assess written answers and generate image packs for Kim’s game.
+A Node.js app for a small daily memory practice: **Kim’s game**, **Leitner card reviews**, and **closed-book recall**. The responsive interface works in a desktop or phone browser. Optional local AI generates cards and reading passages, assesses written answers, and generates image packs for Kim’s game.
 
 ## Run it
 
@@ -47,44 +47,62 @@ The computer runs Recall, Ollama, and ComfyUI; the phone only opens Recall in it
 
 ## Optional local AI
 
-One local text model assesses both blurt responses and typed card answers. A separate local image model generates Kim’s-game pictures. Recall does not download models automatically and has no automatic cloud fallback. Ordinary self-checks and the original object tiles remain available when either service is off.
+One local text model generates Leitner cards and blurt passages, and assesses both blurt responses and typed card answers. A separate local image model generates Kim’s-game pictures. Recall does not download models automatically and has no automatic cloud fallback. Ordinary self-checks and the original object tiles remain available when either service is off.
 
-### Set up Ollama for answer assessment
+### Connect Ollama and your Qwen model
 
-Install and start [Ollama](https://ollama.com/), then choose a locally installed model. To see the exact available names:
+Start [Ollama](https://ollama.com/) on the computer that will run the model. Recall uses an already installed model; it does not install or download one. To check the exact installed names:
 
 ```sh
 ollama list
 ```
 
-`qwen3:32b` is a starting candidate for this app’s grading tasks. Its published Q4_K_M build is approximately 20 GB to download; inference also uses memory for the context and runtime. It has **not** yet been evaluated with Recall on the user’s hardware, so this is a configuration example pending local quality and speed checks. See the [official model entry](https://ollama.com/library/qwen3:32b).
+Start Recall with `npm start`, then open **Practice → Local AI**:
 
-If you want to install that candidate:
+1. Enter the **Ollama address**. Keep `http://127.0.0.1:11434` if Ollama and Recall run on the same computer.
+2. Load the model list and choose your installed Qwen model. The selector uses the names reported by Ollama, so it also works with custom tags and future Qwen versions without assuming a particular `qwen4` identifier.
+3. Select **Test and save connection**. Recall checks that the selected local model exists, asks it for a small structured JSON response, and saves the connection only if that succeeds.
 
-```sh
-ollama pull qwen3:32b
-```
+The connection applies immediately and survives a Recall restart. It is saved on the Recall computer in `data/ai-settings.json`, or under `RECALL_DATA_DIR` if configured. Saved connection settings take precedence over the provider, address, and model in `.env`; advanced environment settings still apply. A failed test or save keeps the previous connection active. A saved connection is shared by browsers using that Recall server; each browser keeps its own cards and practice history.
 
-Copy `.env.example` to `.env` if needed and set:
+**From your iPhone:** enter the address of the Recall computer in Safari, as described above. The Ollama address in Recall’s settings is interpreted by the Node server. If both services run on that computer, keep the Ollama address at `127.0.0.1`; it does not refer to the phone in this field. If Ollama runs on a different computer, use that machine’s private-network IP address and make Ollama reachable from the Recall server.
+
+The normal **Configured** indicator means settings are present. **Test and save** verifies an actual response at that moment. It does not establish grading quality; the real-model evaluation below exercises representative answers.
+
+#### Environment configuration
+
+You can still configure the app using `.env`. Copy `.env.example` to `.env` and set the exact model name shown by `ollama list`:
 
 ```dotenv
 RECALL_AI_PROVIDER=ollama
 RECALL_AI_URL=http://127.0.0.1:11434
-RECALL_AI_MODEL=qwen3:32b
+RECALL_AI_MODEL=your-exact-installed-model-name
 ```
 
-Use the exact model name from `ollama list` if you choose another model. Restart Recall with `npm start`, then open **Practice → Local AI** to see the configured provider and model. The configuration indicator means settings are present; an actual assessment checks that the service and model respond.
+Restart Recall after changing environment settings. If a connection was already saved in the app, reconnect using the UI to change it, or remove only `data/ai-settings.json` to return to environment configuration. This file is separate from practice history and generated images.
 
-The default context length is 16,384 tokens and the assessment deadline is 120 seconds. Optional settings:
+The default context length is 16,384 tokens and each generation or assessment has a 120-second deadline. Optional settings:
 
 ```dotenv
 RECALL_AI_CONTEXT_LENGTH=16384
 RECALL_AI_TIMEOUT_MS=120000
+RECALL_AI_THINK=false
 ```
 
-Long sources may need a larger context or a shorter passage. With Ollama, Recall sends the configured context length with each request. The model must support structured JSON output. The app validates the returned criteria, statuses, and quotations before showing an assessment.
+Recall requests thinking off by default for interactive responses. Set `RECALL_AI_THINK=true` to request thinking, or `auto` to leave that choice to the model. Some models cannot disable thinking entirely. Thinking output is never treated as an answer; Recall reads and validates the final JSON content.
 
-For a local OpenAI-compatible server such as LM Studio, use `RECALL_AI_PROVIDER=openai-compatible`, a local base URL such as `http://127.0.0.1:1234/v1`, and that server’s loaded model identifier. Set `RECALL_AI_API_KEY` only if the local server requires a token. Load the model with enough context in that server’s settings. Supported addresses are loopback or private-network IP addresses; cloud-tagged model names and redirects are rejected.
+Long notes or answers may need a larger context or a shorter passage. With Ollama, Recall sends the configured context length on each request. A conservative input budget rejects material that cannot fit the configured allowance rather than silently clipping it. The model must support structured JSON output.
+
+For a local OpenAI-compatible server such as LM Studio, use `RECALL_AI_PROVIDER=openai-compatible`, a local base URL such as `http://127.0.0.1:1234/v1`, and that server’s loaded model identifier. Set `RECALL_AI_API_KEY` only if that local server requires a token. Load the model with enough context in that server’s settings. This alternative remains environment-configured; the in-app connection form is for Ollama. Supported addresses are loopback or private-network IP addresses. Cloud-tagged and remote-backed Ollama model entries are excluded from the connection picker; redirects are rejected.
+
+### Generate new practice material
+
+- **Cards:** open **My cards → Generate with AI**. Choose a topic, paste notes, or supply both; select a difficulty and request 1–10 cards. Review and edit the draft questions and answers, choose which ones to keep, then add them. Added cards start in box 1 and are due immediately. Generating or discarding a draft does not change existing cards or their schedules.
+- **Blurt:** choose **Generate with AI** when preparing a blurt session. Request a short passage from a topic or your notes, inspect and edit its title and text, then read it and continue through the usual hidden-source recall and assessment flow.
+- **From notes:** the model is instructed to use only the supplied material. Generated cards include exact excerpts from the notes, checked by Recall, so you can inspect where an answer came from.
+- **From a topic:** the model drafts material from its own knowledge. These are labelled AI drafts. Review the facts before learning them; validation checks structure and quoted evidence, not factual truth.
+
+Difficulty changes the generation instructions, not the Leitner schedule. Assessment still compares your answer against the actual saved card or passage, including any edits you made. One text request runs at a time; a second request gives a clear busy message. Errors preserve the draft inputs, and leaving a generation screen cancels the pending request.
 
 ### How answer assessment works
 
@@ -129,7 +147,7 @@ A daily practice flow connects the three activities. The dashboard shows actual 
 
 ### Leitner reviews and My cards
 
-- Start with six sample cards, or create and edit your own questions and answers.
+- Start with six sample cards, create your own questions and answers, or generate editable drafts with your local model.
 - Try the answer from memory before revealing it, then select **Remembered** or **Forgot / partly**.
 - With local AI configured, type an answer and request an assessment. The saved review retains the AI feedback and the final grade you accepted or selected.
 - Remembered cards advance one box, up to box 5. Forgotten cards return to box 1.
@@ -139,7 +157,7 @@ A daily practice flow connects the three activities. The dashboard shows actual 
 
 ### The blurt method
 
-- Read a sample passage or paste your own.
+- Read a sample passage, paste your own, or generate and edit one with your local model.
 - Hide the source and reconstruct it in your own words.
 - Compare your response with the source and self-check the key points.
 - Optionally ask the local model to assess each source-grounded point and save that feedback with the session.
@@ -152,7 +170,7 @@ Results remain separate by activity. Object matching describes immediate recall 
 
 ## Data and privacy
 
-Cards, passages, written answers, and practice history are saved in the browser’s local storage. If you request an AI assessment, the selected source/reference and answer pass through the Node server to the configured local model. Recall does not persist assessment prompt bodies in server logs or a server-side practice database. A model server’s own logging is controlled by that server. Generated image files, prompts, and seeds are stored on the Recall server for reuse. There are no accounts or synchronization endpoints.
+Cards, passages, written answers, and practice history are saved in the browser’s local storage. If you request AI generation or assessment, the selected topic, notes, source/reference, and answer pass through the Node server to the configured local model. Recall does not persist text-generation or assessment prompt bodies in server logs or a server-side practice database. The server saves only the Ollama connection settings; generated text is kept in your browser when you choose to add cards or save a practice session. A model server’s own logging is controlled by that server. Generated image files, prompts, and seeds are stored on the Recall server for reuse. There are no accounts or synchronization endpoints.
 
 - Data is specific to the browser and site address. Another browser, device, port or hostname has a separate collection.
 - The earlier hosted preview and this Node app therefore have separate saved data. This repository contains no personal practice records.
@@ -175,20 +193,21 @@ The test suite includes:
 
 - Learning and storage tests: aliases, duplicates and extras; Leitner scheduling; distinct progress measures; corrupt-data protection; saved assessment evidence; and Auckland midnight/daylight-saving behavior.
 - HTTP and startup integration tests: the actual page and assets; GET/HEAD handling; health responses; caching; allowed methods; malformed and unsafe paths; the public-file boundary; configuration; startup from another directory; and graceful shutdown.
-- Local text-provider fixtures: Ollama and compatible-server requests, independent rubrics, structured output and evidence validation, missing configuration, and failure handling.
+- Local text-provider fixtures: Ollama and compatible-server requests, independent rubrics, generation previews, structured output and evidence validation, thinking controls, connection probes, missing configuration, and failure handling.
+- Connection and route fixtures: model discovery, local-model filtering, saved configuration across restarts, atomic connection changes, generation endpoints, shared inference limits, cancellation, and failed-save preservation.
 - Local image-provider fixtures: sequential generation, completed-pack persistence, bounded requests, invalid outputs, shutdown, and filesystem boundaries.
 
 Tests use Node’s built-in test runner and start isolated servers on automatically assigned local ports. `npm ci --ignore-scripts` is also supported for workflows that expect a lockfile, although there are no package dependencies.
 
 ### Evaluate an actual installed model
 
-After configuring and starting the local text model, run:
+After connecting through the app (or configuring `.env`) and starting the local text model, run:
 
 ```sh
 npm run eval:ai
 ```
 
-This opt-in check calls the real configured model on ten small cases and reports expected/actual verdicts plus latency. It covers paraphrases, reversed relationships, incorrect numbers, omissions, irrelevant fluent answers, and answer-contained instructions. A mismatch or request error gives a nonzero exit. The cases and expected labels are reviewable in `tests/fixtures/ai-evaluation.json`.
+This opt-in check loads the same saved connection as the app and calls the real configured model on ten small cases and reports expected/actual verdicts plus latency. It covers paraphrases, reversed relationships, incorrect numbers, omissions, irrelevant fluent answers, and answer-contained instructions. A mismatch or request error gives a nonzero exit. The cases and expected labels are reviewable in `tests/fixtures/ai-evaluation.json`.
 
 Provider fixtures verify the integration, not an actual model’s grading quality. This small real-model check is a starting sanity check, not an independently validated general grading benchmark. Inference speed, grading quality, and generated-image clarity on the user’s machine remain unverified until they are exercised there.
 
@@ -199,7 +218,7 @@ Provider fixtures verify the integration, not an actual model’s grading qualit
 - Static routes are explicitly limited to the application assets. The server does not expose arbitrary files from the checkout.
 - Static assets support conditional requests; headers allow the browser to revalidate changed content.
 - SIGINT and SIGTERM stop the server gracefully.
-- Optional AI routes forward selected assessment inputs and coordinate locally generated image packs. Provider URLs and credentials come from server configuration, not browser requests.
+- Optional AI routes generate text, forward selected assessment inputs, and coordinate locally generated image packs. Only the connection-setup routes accept an Ollama address; they validate it as local before making a request. Generation and assessment always use the active server configuration. Credentials are never returned to the browser.
 
 This build is intended for a trusted computer or local network. The AI endpoints have no user authentication and can consume the computer’s model resources. Add authentication and access controls before exposing the service publicly. A deployment can use `npm start`, `HOST=0.0.0.0`, the hosting service’s port, and an HTTPS reverse proxy, but the local model services must be reachable from that Node host. No database is required for the current browser-local storage model.
 
@@ -209,7 +228,8 @@ This build is intended for a trusted computer or local network. The AI endpoints
 | --- | --- |
 | `server.mjs` | Node HTTP server, configuration and lifecycle |
 | `ai/http.mjs` | Local-AI HTTP routes and request boundaries |
-| `ai/text.mjs` | Local text-model assessment and rubric validation |
+| `ai/text.mjs` | Local text generation, assessment, connection probes, and output validation |
+| `ai/connection.mjs` | Ollama discovery and persistent connection settings |
 | `ai/images.mjs` | Local ComfyUI workflow, jobs, and completed image packs |
 | `public/index.html` | Application shell |
 | `public/styles.css` | Responsive desktop and phone layout |
@@ -218,7 +238,9 @@ This build is intended for a trusted computer or local network. The AI endpoints
 | `public/icon.svg` | App mark |
 | `tests/engine.test.mjs` | Learning and storage tests |
 | `tests/server.test.mjs` | HTTP and CLI integration tests |
-| `tests/text-ai.test.mjs` | Local text-provider integration fixtures |
+| `tests/text-ai.test.mjs` | Local assessment-provider integration fixtures |
+| `tests/text-generation.test.mjs` | Local generation and connection-probe fixtures |
+| `tests/connection-ai.test.mjs` | Ollama connection, discovery, and persistence checks |
 | `tests/images-ai.test.mjs` | Local ComfyUI integration fixtures |
 | `scripts/evaluate-ai.mjs` | Opt-in checks against an actual local text model |
 | `data/kim-packs/` | Generated image cache, excluded from Git |
@@ -228,7 +250,8 @@ This build is intended for a trusted computer or local network. The AI endpoints
 - [Node.js HTTP API](https://nodejs.org/api/http.html)
 - [Node.js command-line options](https://nodejs.org/api/cli.html)
 - [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
-- [Qwen3 32B model entry](https://ollama.com/library/qwen3:32b)
+- [Ollama installed-model list](https://docs.ollama.com/api/tags)
+- [Ollama thinking controls](https://docs.ollama.com/capabilities/thinking)
 - [LM Studio structured output](https://lmstudio.ai/docs/developer/openai-compat/structured-output)
 - [ComfyUI local server routes](https://docs.comfy.org/development/comfyui-server/comms_routes)
 - [Kim’s game](https://www.scouts.org.uk/activities/play-kims-game/)

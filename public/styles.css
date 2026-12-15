@@ -15,3 +15,39 @@
 
 /* Optional local-AI feedback and image packs. */
 .ai-settings-card{padding:22px;border:1px solid var(--line);border-radius:18px;margin:18px 0;background:var(--paper,#fff)}.ai-settings-card>p{line-height:1.65}.ai-feedback{padding:20px;border:1px solid #cbdccc;border-radius:16px;background:#f3f7ef;margin:20px 0}.ai-feedback>p{line-height:1.6;margin:10px 0}.assessment-points{margin:16px 0}.assessment-point{border-top:1px solid #dce4d8;padding:12px 0}.assessment-point summary{cursor:pointer;display:flex;gap:10px;align-items:baseline;line-height:1.5;font-size:14px}.point-status{font-size:10px;letter-spacing:.04em;text-transform:uppercase;min-width:105px;flex-shrink:0;font-weight:700;color:#47694a}.partial .point-status,.missing .point-status{color:#976a2d}.contradicted .point-status{color:#9c453f}.uncertain .point-status{color:#756482}.point-detail{padding:8px 0 0;font-size:13px;line-height:1.65}.point-detail p{margin:8px 0;white-space:pre-wrap}.point-detail strong{font-size:11px;text-transform:uppercase;color:#758173}.pack-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:18px}.pack-object{text-align:center;padding:8px;border:1px solid var(--line);border-radius:12px;min-width:0}.pack-object img{width:100%;aspect-ratio:1;object-fit:contain;border-radius:7px;background:#f3f1eb}.pack-object strong{display:block;font-size:12px;margin:7px 0}.pack-object .text-button{font-size:12px}.pack-object.excluded{opacity:.45}.generation-status{font-size:13px;line-height:1.6;margin:14px 0 0}.kim-image{width:100%;aspect-ratio:1;object-fit:contain;border-radius:12px;display:block}.object-tile.generated-tile{padding:4px;min-height:0;overflow:hidden;background:#f6f4ee}.review-history{border-top:1px solid var(--line);padding:18px 0}.review-history>summary{cursor:pointer;line-height:1.6}.review-history>summary .tag{display:block;width:max-content;margin-top:8px}code{font-size:.9em;overflow-wrap:anywhere}.ai-feedback .section-line{align-items:start;gap:12px}.ai-feedback h3{font-size:20px}.ai-feedback .tag{white-space:nowrap}@media(max-width:600px){.pack-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.ai-settings-card,.ai-feedback{padding:16px}.assessment-point summary{display:block}.point-status{display:block;margin-bottom:4px}.ai-feedback .section-line{flex-wrap:wrap}}
+
+/* Ollama setup and editable generation drafts. */
+.page-actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:flex-end}
+.connection-find{margin-top:16px}
+.connection-notice{font-size:13px;line-height:1.7;padding:12px 14px;border-radius:10px;background:#e8f0e1;color:#416044;margin-top:15px;overflow-wrap:anywhere}
+.ai-settings-card .section-line{flex-wrap:wrap;gap:10px}
+.ai-settings-card .field-help{overflow-wrap:anywhere}
+.ai-generate-actions{flex-wrap:wrap}
+.generation-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
+.generation-options>.form-group{min-width:0}
+.generation-preview{margin-top:30px;padding-top:24px;border-top:1px solid var(--line);scroll-margin-top:75px}
+.generation-preview>.section-line{align-items:flex-start;flex-wrap:wrap;gap:10px}
+.generation-preview h3{font-size:22px;overflow-wrap:anywhere}
+.generation-preview>.field-help{font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.generated-card-list{display:flex;flex-direction:column;gap:16px;margin:22px 0 16px}
+.generated-card{padding:18px;border:1px solid var(--line);border-radius:16px;background:#fff}
+.generated-card .form-group{margin-top:15px}
+.generated-selection{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:600;min-height:28px;cursor:pointer}
+.generated-selection input{width:18px;height:18px;accent-color:var(--forest);flex-shrink:0}
+textarea.compact-field{min-height:85px}
+.generation-source-quote{font-size:13px;line-height:1.6;margin-top:14px;color:var(--muted)}
+.generation-source-quote summary{cursor:pointer}
+.generation-source-quote p{margin-top:9px;white-space:pre-wrap;overflow-wrap:anywhere}
+.generator-back{margin-top:22px}
+.knowledge-card .generated-by{font-size:12px;margin-top:14px;color:var(--muted)}
+.generation-preview>.button{margin-top:12px}
+@media(max-width:600px){
+  .page-head:has(.page-actions){flex-wrap:wrap}
+  .page-actions{width:100%;justify-content:flex-start}
+  .page-actions .button{font-size:13px;padding:10px 13px;min-height:41px}
+  .source-switch{flex-wrap:wrap}
+  .source-switch button{min-width:90px;line-height:1.45}
+  .generated-card{padding:14px}
+  .generation-options{gap:10px}
+  .ai-generate-actions>.button{min-width:145px}
+}

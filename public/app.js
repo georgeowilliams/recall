@@ -1,5 +1,5 @@
 import { OBJECTS, SAMPLE_PASSAGES, uid, scoreRecall, nextCard, dueCards, metrics, loadState, saveState, localDateKey, STORAGE_KEY } from './engine.js';
-import { api, assess, preloadImages } from './ai-client.js';
+import { api, assess, generate, preloadImages } from './ai-client.js';
 
 const loaded = loadState();
 let state = loaded.state;
@@ -15,6 +15,7 @@ let sourceMode = 'sample';
 let selectedSample = SAMPLE_PASSAGES[0].id;
 let customSource = '';
 let customTitle = '';
+let customGeneration = null;
 let aiStatus = { text: { configured: false }, images: { configured: false } };
 let aiLoaded = false;
 let aiLoadError = '';
@@ -25,6 +26,20 @@ let imageJob = null;
 let imagePoll = null;
 let packBusy = false;
 let generationCount = 8;
+let aiRefreshSerial = 0;
+let connectionSettings = null;
+let connectionDraft = { url: 'http://127.0.0.1:11434', model: '' };
+let connectionDirty = false;
+let connectionModels = [];
+let connectionBusy = '';
+let connectionError = '';
+let connectionNotice = '';
+let connectionChecked = null;
+let generatorOpen = false;
+let generator = null;
+let generatorReturn = 'cards';
+let generationResume = null;
+const generationDrafts = {};
 const app = document.querySelector('#app');
 const modalRoot = document.querySelector('#modal-root');
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -53,7 +68,11 @@ const titles = {kim:'Kim’s game',review:'Spaced review',blurt:'The blurt metho
 const subtitles = {kim:'Notice. Hide. Remember.',review:'Keep your knowledge close.',blurt:'Close the source. Find the gaps.'};
 const now = () => new Date();
 
-function cancelRequest() { activeRequest?.abort(); activeRequest = null; }
+function cancelRequest() {
+  activeRequest?.abort(); activeRequest = null;
+  connectionBusy = '';
+  if (generator) generator.busy = false;
+}
 function cardRevision(card) { return JSON.stringify([card.id,card.question,card.answer,card.box,card.dueAt,card.reviewCount]); }
 function assessmentMarkup(result) {
   const names={present:'Remembered',partial:'Partly remembered',missing:'Missing',contradicted:'Contradicted',uncertain:'Needs your check'};
@@ -62,21 +81,261 @@ function assessmentMarkup(result) {
 }
 
 async function refreshAI() {
-  try {
-    const results=await Promise.all([api('/api/ai/status',{timeout:10000}),api('/api/images/packs',{timeout:10000})]);
-    aiStatus=results[0];imagePacks=Array.isArray(results[1].packs)?results[1].packs:[];aiLoadError='';
-  } catch(error) { aiLoadError=error.message; }
-  aiLoaded=true;
-  if(aiPanelOpen)renderLocalAI();else if(exercise?.kind==='kim'&&exercise.phase==='setup')renderKimSetup();else if(!modalRoot.innerHTML)render();
+  const serial = ++aiRefreshSerial;
+  const results = await Promise.allSettled([
+    api('/api/ai/status', {timeout:10000}),
+    api('/api/images/packs', {timeout:10000}),
+    api('/api/ai/settings', {timeout:10000}),
+  ]);
+  if (serial !== aiRefreshSerial) return;
+  const errors = [];
+  if (results[0].status === 'fulfilled') aiStatus = results[0].value;
+  else errors.push(results[0].reason.message);
+  if (results[1].status === 'fulfilled') imagePacks = Array.isArray(results[1].value.packs) ? results[1].value.packs : [];
+  else errors.push(results[1].reason.message);
+  if (results[2].status === 'fulfilled' && results[2].value.settings) {
+    connectionSettings = results[2].value.settings;
+    if (!connectionDirty && !connectionBusy) {
+      connectionDraft = connectionSettings.provider === 'ollama'
+        ? {url:connectionSettings.url || 'http://127.0.0.1:11434', model:connectionSettings.model || ''}
+        : {url:'http://127.0.0.1:11434', model:''};
+    }
+  } else errors.push(results[2].status === 'rejected' ? results[2].reason.message : 'Connection settings could not be loaded.');
+  aiLoadError = [...new Set(errors)].join(' ');
+  aiLoaded = true;
+  if (aiPanelOpen) renderLocalAI();
+  else if (generatorOpen) renderGenerator();
+  else if (exercise?.kind === 'kim' && exercise.phase === 'setup') renderKimSetup();
+  else if (!modalRoot.innerHTML) render();
 }
 function localAI() {
-  cancelRequest();clearInterval(interval);interval=null;exercise=null;aiPanelOpen=true;renderLocalAI();
+  cancelRequest(); clearInterval(interval); interval = null; clearTimeout(imagePoll);
+  generatorOpen = false; editingCard = false; editorId = null;
+  exercise = null; aiPanelOpen = true; renderLocalAI();
   refreshAI();
-  if(imageJob&&['queued','running'].includes(imageJob.status))pollImageJob();
+  if (imageJob && ['queued','running'].includes(imageJob.status)) pollImageJob();
 }
 function renderLocalAI() {
-  const excluded=new Set(state.settings.excludedImageIds||[]);
-  sheet(`<h2>Local AI, at your pace.</h2><p class="lead">Get feedback on your answers and build a collection of images to remember.</p><section class="ai-settings-card"><div class="section-line"><h3>Answer assessment</h3><span class="tag">${aiStatus.text?.configured?'CONFIGURED':'OPTIONAL'}</span></div>${aiStatus.text?.configured?`<p>${esc(aiStatus.text.provider)} · <strong>${esc(aiStatus.text.model)}</strong></p><p class="field-help">Write your answer, then choose Assess with local AI. You can always self-check instead.</p>`:`<p>Connect the model running in Ollama on your computer.</p><p class="field-help">Set <code>RECALL_AI_MODEL</code> to an installed model in the server’s <code>.env</code> file and restart Recall. The README has the setup steps.</p>${aiStatus.text?.reason?`<p class="field-help">${esc(aiStatus.text.reason)}</p>`:''}`}</section><section class="ai-settings-card"><div class="section-line"><h3>Images for Kim’s game</h3><span class="tag">${imagePacks.length} PACKS</span></div><p>Generate single-object pictures ahead of play. Review each pack here and exclude anything unclear.</p>${aiStatus.images?.configured?`<p class="field-help">ComfyUI · ${esc(aiStatus.images.checkpoint||'local image model')}</p><div class="form-group"><label for="pack-size">Objects in a new pack</label><select id="pack-size" class="field" ${packBusy?'disabled':''}>${[8,12,16].map(n=>`<option value="${n}" ${generationCount===n?'selected':''}>${n} objects</option>`).join('')}</select></div><button class="button secondary wide" data-action="generate-pack" ${packBusy?'disabled':''}>${packBusy?'Generating images…':'Generate an image pack'}</button>`:`<p class="field-help">Connect a local ComfyUI server and set <code>RECALL_IMAGE_CHECKPOINT</code> to your installed SDXL checkpoint. Existing packs remain usable when the generator is off.</p>`}${imageJob?`<p class="generation-status" role="status">${imageJob.status==='complete'?'Your new pack is ready.':imageJob.status==='failed'?esc(imageJob.error||'Generation did not finish. You can try again.'):`${imageJob.completed||0} of ${imageJob.total||generationCount} images ready. This can take a few minutes.`}</p>`:''}</section>${imagePacks.map((pack,i)=>`<section class="ai-settings-card"><div class="section-line"><h3>Image pack ${imagePacks.length-i}</h3><span class="small-label">${pack.objects.filter(o=>!excluded.has(o.imageId)).length} usable</span></div><p class="field-help">${esc(new Date(pack.createdAt).toLocaleDateString())} · Select this pack in Kim’s game.</p><div class="pack-grid">${pack.objects.map(o=>`<div class="pack-object ${excluded.has(o.imageId)?'excluded':''}"><img src="${esc(o.imageUrl)}" alt="${esc(o.name)}" loading="lazy"><strong>${esc(o.name)}</strong><button class="text-button" data-action="toggle-image" data-id="${esc(o.imageId)}">${excluded.has(o.imageId)?'Include':'Exclude'}</button></div>`).join('')}</div></section>`).join('')}<p class="field-help">AI assessment sends your source and answer to this Recall server and its configured local model. Image packs are stored on the server. Your practice history stays in this browser.</p>${aiLoadError?`<p class="error-text" role="alert">${esc(aiLoadError)}</p>`:''}<button class="text-button" data-action="refresh-ai">Refresh connection settings</button>`,'Local AI');
+  const excluded = new Set(state.settings.excludedImageIds || []);
+  const busy = Boolean(connectionBusy);
+  const models = connectionModels.map(model => model.name);
+  const currentMissing = connectionDraft.model && !models.includes(connectionDraft.model);
+  const tested = aiStatus.text?.configured && connectionChecked?.model === aiStatus.text.model
+    && connectionChecked?.provider === aiStatus.text.provider && connectionChecked?.settings?.url === connectionSettings?.url;
+  const connection = `<section class="ai-settings-card">
+    <div class="section-line"><h3>Ollama connection</h3><span class="tag">${tested?'TESTED':aiStatus.text?.configured?'CONFIGURED':'OPTIONAL'}</span></div>
+    <p>Use your installed Qwen model, or another local text model, to generate cards and passages and assess your answers.</p>
+    ${aiStatus.text?.configured?`<p class="field-help">Current model: <strong>${esc(aiStatus.text.model)}</strong> · ${esc(aiStatus.text.provider)}${connectionSettings?.saved?' · saved on this Recall server':''}</p>`:''}
+    <form id="ollama-connection-form">
+      <div class="form-group"><label for="ollama-url">Ollama server address</label><input class="field" id="ollama-url" type="url" value="${esc(connectionDraft.url)}" placeholder="http://127.0.0.1:11434" maxlength="500" required ${busy?'disabled':''} spellcheck="false" autocomplete="off"><p class="field-help">Use this address when Ollama runs on the same computer as Recall. From your phone, open Recall on that computer; the phone does not connect to Ollama directly.</p></div>
+      <button type="button" class="button secondary wide connection-find" data-action="ollama-models" ${busy?'disabled':''}>${connectionBusy==='models'?'Finding installed models…':'Find installed models'}</button>
+      <div class="form-group"><label for="ollama-model">Installed model</label><select class="field" id="ollama-model" ${busy?'disabled':''}><option value="">${models.length?'Choose an installed model':'Find models to choose your Qwen installation'}</option>${currentMissing?`<option value="${esc(connectionDraft.model)}" selected>${esc(connectionDraft.model)} (current)</option>`:''}${models.map(name=>`<option value="${esc(name)}" ${name===connectionDraft.model?'selected':''}>${esc(name)}</option>`).join('')}</select></div>
+      <div class="button-row"><button id="ollama-connect" type="submit" class="button" ${busy||!connectionDraft.model?'disabled':''}>${connectionBusy==='connect'?'Testing the model…':'Test and save connection'}</button></div>
+    </form>
+    ${connectionBusy?`<p class="generation-status" role="status">${connectionBusy==='connect'?'Loading the selected model and checking a small structured response. This can take a moment.':'Looking for models installed on this Ollama server.'}</p>`:''}
+    ${connectionNotice?`<p class="connection-notice" role="status">${esc(connectionNotice)}</p>`:''}
+    ${connectionError?`<p class="error-text" role="alert">${esc(connectionError)}</p>`:''}
+    ${connectionSettings?.error?`<p class="error-text" role="alert">${esc(connectionSettings.error)}</p>`:''}
+    ${generationResume?`<button class="button secondary wide connection-find" data-action="generate-${generationResume.kind}">Return to your ${generationResume.kind==='cards'?'cards':'passage'} draft</button>`:''}
+    ${aiStatus.text?.configured?'<div class="button-row ai-generate-actions"><button class="button secondary" data-action="generate-cards">Generate cards</button><button class="button secondary" data-action="generate-blurt">Generate a passage</button></div><p class="field-help">For feedback, write an answer during a card review or blurt session, then choose Assess with local AI.</p>':''}
+  </section>`;
+  sheet(`<h2>Your local practice partner.</h2><p class="lead">Connect your model once, then make new material and check what you remember.</p>${connection}<section class="ai-settings-card"><div class="section-line"><h3>Images for Kim’s game</h3><span class="tag">${imagePacks.length} PACKS</span></div><p>Pictures use a separate ComfyUI image model. Generate them ahead of play, then exclude any unclear images.</p>${aiStatus.images?.configured?`<p class="field-help">ComfyUI · ${esc(aiStatus.images.checkpoint||'local image model')}</p><div class="form-group"><label for="pack-size">Objects in a new pack</label><select id="pack-size" class="field" ${packBusy?'disabled':''}>${[8,12,16].map(n=>`<option value="${n}" ${generationCount===n?'selected':''}>${n} objects</option>`).join('')}</select></div><button class="button secondary wide" data-action="generate-pack" ${packBusy?'disabled':''}>${packBusy?'Generating images…':'Generate an image pack'}</button>`:`<p class="field-help">Connect a local ComfyUI server and set <code>RECALL_IMAGE_CHECKPOINT</code> to your installed SDXL checkpoint. Existing packs remain usable when the generator is off.</p>`}${imageJob?`<p class="generation-status" role="status">${imageJob.status==='complete'?'Your new pack is ready.':imageJob.status==='failed'?esc(imageJob.error||'Generation did not finish. You can try again.'):`${imageJob.completed||0} of ${imageJob.total||generationCount} images ready. This can take a few minutes.`}</p>`:''}</section>${imagePacks.map((pack,i)=>`<section class="ai-settings-card"><div class="section-line"><h3>Image pack ${imagePacks.length-i}</h3><span class="small-label">${pack.objects.filter(o=>!excluded.has(o.imageId)).length} usable</span></div><p class="field-help">${esc(new Date(pack.createdAt).toLocaleDateString())} · Select this pack in Kim’s game.</p><div class="pack-grid">${pack.objects.map(o=>`<div class="pack-object ${excluded.has(o.imageId)?'excluded':''}"><img src="${esc(o.imageUrl)}" alt="${esc(o.name)}" loading="lazy"><strong>${esc(o.name)}</strong><button class="text-button" data-action="toggle-image" data-id="${esc(o.imageId)}">${excluded.has(o.imageId)?'Include':'Exclude'}</button></div>`).join('')}</div></section>`).join('')}<p class="field-help">Generation sends your topic or notes to this Recall server and its configured local model. Assessment sends the selected reference and your answer. Practice history stays in this browser; connection settings and image packs are saved on the server.</p>${aiLoadError?`<p class="error-text" role="alert">${esc(aiLoadError)}</p>`:''}<button class="text-button" data-action="refresh-ai">Refresh connection settings</button>`,'Local AI',true);
+}
+async function findOllamaModels() {
+  if (!aiPanelOpen || connectionBusy) return;
+  const url = connectionDraft.url.trim();
+  if (!url) { connectionError = 'Enter the address of your Ollama server.'; renderLocalAI(); return; }
+  cancelRequest(); const controller = new AbortController(); activeRequest = controller;
+  connectionBusy = 'models'; connectionError = ''; connectionNotice = ''; renderLocalAI();
+  try {
+    const result = await api('/api/ai/models', {body:{url}, signal:controller.signal, timeout:15000});
+    if (!aiPanelOpen || activeRequest !== controller) return;
+    if (!Array.isArray(result.models) || result.models.some(model => !model || typeof model.name !== 'string' || !model.name.trim())) {
+      throw new Error('The server did not return a usable list of installed models. Try again.');
+    }
+    connectionModels = result.models;
+    if (!connectionModels.some(model => model.name === connectionDraft.model)) connectionDraft.model = '';
+    connectionNotice = result.models.length
+      ? `Found ${result.models.length} local ${result.models.length===1?'model':'models'}. Select your model, then test and save the connection.`
+      : 'No local models were found. Install a model in Ollama, then find models again.';
+  } catch (error) {
+    if (!aiPanelOpen || activeRequest !== controller) return;
+    if (error.name !== 'AbortError') connectionError = error.message;
+  }
+  if (aiPanelOpen && activeRequest === controller) { activeRequest = null; connectionBusy = ''; renderLocalAI(); }
+}
+async function connectOllama() {
+  if (!aiPanelOpen || connectionBusy) return;
+  const input = {url:connectionDraft.url.trim(), model:connectionDraft.model};
+  if (!input.url || !input.model) { connectionError = 'Find your installed models and choose the one to use.'; renderLocalAI(); return; }
+  cancelRequest(); const controller = new AbortController(); activeRequest = controller;
+  connectionBusy = 'connect'; connectionError = ''; connectionNotice = ''; renderLocalAI();
+  try {
+    const result = await api('/api/ai/connect', {body:input, signal:controller.signal, timeout:330000});
+    if (!aiPanelOpen || activeRequest !== controller) return;
+    if (!result.settings || !result.text?.configured) throw new Error('The saved connection could not be confirmed. Refresh connection settings to check it.');
+    ++aiRefreshSerial;
+    connectionSettings = result.settings; aiStatus.text = result.text;
+    connectionDraft = {url:result.settings.url, model:result.settings.model}; connectionDirty = false;
+    connectionChecked = result;
+    connectionNotice = `Connected to ${result.text.model}. The model returned a valid test response and your connection is saved.`;
+  } catch (error) {
+    if (!aiPanelOpen || activeRequest !== controller) return;
+    if (error.name !== 'AbortError') connectionError = error.message;
+  }
+  if (aiPanelOpen && activeRequest === controller) { activeRequest = null; connectionBusy = ''; renderLocalAI(); }
+}
+function captureBlurtSetup() {
+  const text = document.querySelector('#blurt-source-text');
+  const title = document.querySelector('#blurt-title');
+  const sample = document.querySelector('#sample-select');
+  if (text) customSource = text.value;
+  if (title) customTitle = title.value;
+  if (sample) selectedSample = sample.value;
+}
+function openGenerator(kind) {
+  if (!['cards','blurt'].includes(kind)) return;
+  const resume = generationResume?.kind === kind ? generationResume : null;
+  if (resume) exercise = resume.exercise;
+  generationResume = null;
+  const fromLocalAI = aiPanelOpen;
+  if (exercise?.kind === 'blurt' && exercise.phase === 'setup') captureBlurtSetup();
+  cancelRequest(); clearTimeout(imagePoll); clearInterval(interval); interval = null;
+  aiPanelOpen = false; editingCard = false; editorId = null;
+  if (kind === 'blurt') {
+    generatorReturn = 'blurt';
+    if (exercise?.kind !== 'blurt' || exercise.phase !== 'setup') {
+      exercise = {kind:'blurt', phase:'setup', daily:false, dailyStep:0, startedAt:Date.now(), id:uid()};
+    }
+  } else { exercise = null; generatorReturn = fromLocalAI ? 'local-ai' : 'cards'; }
+  if (resume) generatorReturn = resume.returnTo;
+  generator = generationDrafts[kind] ||= {kind, topic:'', source:'', difficulty:'intermediate', count:5, busy:false, error:'', notice:'', result:null};
+  generatorOpen = true;
+  renderGenerator();
+}
+function captureGenerationFields() {
+  if (!generatorOpen || !generator) return;
+  const fields = {topic:'generation-topic', source:'generation-source', difficulty:'generation-difficulty', count:'generation-count'};
+  for (const [key,id] of Object.entries(fields)) {
+    const field = document.getElementById(id);
+    if (field) generator[key] = key === 'count' ? Number(field.value) : field.value;
+  }
+  for (const field of modalRoot.querySelectorAll('[data-generated-field]')) {
+    const card = generator.cards?.[Number(field.dataset.index)];
+    if (card) card[field.dataset.generatedField] = field.value;
+  }
+  for (const field of modalRoot.querySelectorAll('[data-generated-select]')) {
+    const card = generator.cards?.[Number(field.dataset.generatedSelect)];
+    if (card) card.selected = field.checked;
+  }
+  const title = document.getElementById('generated-title');
+  const passage = document.getElementById('generated-passage');
+  if (title) generator.title = title.value;
+  if (passage) generator.passage = passage.value;
+}
+function renderGenerator() {
+  if (!generatorOpen || !generator) return;
+  const current = generator, cards = current.kind === 'cards', busy = current.busy;
+  const label = cards ? 'Generate cards' : 'Generate a passage';
+  const preview = !current.result ? '' : `<section class="generation-preview">
+    <div class="section-line"><h3>${cards?esc(current.result.title):'Your new passage'}</h3><span class="tag">AI DRAFT</span></div>
+    <p class="field-help">Drafted with ${esc(current.result.model)}${current.result.grounding==='source'?' from your notes':''}. Check the facts and wording, and edit anything you want to change.</p>
+    ${cards?`<div class="generated-card-list">${current.cards.map((card,i)=>`<article class="generated-card">
+      <label class="generated-selection"><input type="checkbox" data-generated-select="${i}" ${card.selected?'checked':''} ${busy?'disabled':''}><span>Add card ${i+1}</span></label>
+      <div class="form-group"><label for="generated-question-${i}">Question ${i+1}</label><textarea class="field compact-field" id="generated-question-${i}" data-generated-field="question" data-index="${i}" rows="2" maxlength="1000" ${busy?'disabled':''}>${esc(card.question)}</textarea></div>
+      <div class="form-group"><label for="generated-answer-${i}">Answer ${i+1}</label><textarea class="field" id="generated-answer-${i}" data-generated-field="answer" data-index="${i}" rows="3" maxlength="8000" ${busy?'disabled':''}>${esc(card.answer)}</textarea></div>
+      ${card.sourceQuote?`<details class="generation-source-quote"><summary>Excerpt from your notes</summary><p>${esc(card.sourceQuote)}</p></details>`:''}
+    </article>`).join('')}</div><p class="field-help">Only selected cards are added. They start in box 1, ready to review; your existing cards keep their schedules.</p><button class="button wide" data-action="save-generated-cards" ${busy?'disabled':''}>Add selected cards</button>`:`
+      <div class="form-group"><label for="generated-title">Passage title</label><input class="field" id="generated-title" maxlength="120" value="${esc(current.title)}" ${busy?'disabled':''}></div>
+      <div class="form-group"><label for="generated-passage">Passage to practise</label><textarea class="field" id="generated-passage" rows="9" maxlength="6000" ${busy?'disabled':''}>${esc(current.passage)}</textarea></div>
+      <div class="button-row"><button class="button" data-action="use-generated-passage" ${busy?'disabled':''}>Read this passage</button></div><p class="field-help">Next, hide the passage and recall it in your own words. Your local model can then assess your answer against this text.</p>`}
+  </section>`;
+  sheet(`<h2>${cards?'New questions. Useful knowledge.':'A fresh passage to remember.'}</h2><p class="lead">Choose a topic or paste your notes. Your local model will draft ${cards?'a set of cards':'a short reading passage'} for you to review.</p>
+    ${!aiStatus.text?.configured?'<div class="exercise-help">Connect a local model before generating material. Your request will stay here while you set it up.</div><button class="button secondary wide connection-find" data-action="generation-configure">Connect local AI</button>':`<p class="field-help">Using ${esc(aiStatus.text.model)} on your local service.</p>`}
+    <form id="generation-form">
+      <div class="form-group"><label for="generation-topic">Topic</label><input class="field" id="generation-topic" maxlength="200" placeholder="e.g. how a camera works" value="${esc(current.topic)}" ${busy?'disabled':''}></div>
+      <div class="form-group"><label for="generation-source">Your notes (optional)</label><textarea class="field" id="generation-source" rows="4" maxlength="8000" placeholder="Paste the material you want to remember…" ${busy?'disabled':''}>${esc(current.source)}</textarea><p class="field-help">With notes, the model uses that material as its reference. Otherwise it drafts from your topic.</p></div>
+      <div class="generation-options"><div class="form-group"><label for="generation-difficulty">Difficulty</label><select class="field" id="generation-difficulty" ${busy?'disabled':''}>${[['beginner','Beginner'],['intermediate','Intermediate'],['advanced','Advanced']].map(([value,title])=>`<option value="${value}" ${current.difficulty===value?'selected':''}>${title}</option>`).join('')}</select></div>${cards?`<div class="form-group"><label for="generation-count">Number of cards</label><select class="field" id="generation-count" ${busy?'disabled':''}>${Array.from({length:10},(_,i)=>i+1).map(n=>`<option value="${n}" ${current.count===n?'selected':''}>${n} ${n===1?'card':'cards'}</option>`).join('')}</select></div>`:''}</div>
+      <div class="button-row"><button type="submit" class="button ${current.result?'secondary':''}" ${busy||!aiStatus.text?.configured?'disabled':''}>${busy?'Making your draft…':current.result?'Generate a new draft':label}</button>${busy?'<button type="button" class="button secondary" data-action="cancel-generation">Cancel generation</button>':''}</div>
+    </form>
+    ${busy?'<p class="generation-status" role="status">Your local model is working. Loading it for the first request can take a moment.</p>':''}
+    ${current.notice?`<p class="connection-notice" role="status">${esc(current.notice)}</p>`:''}
+    ${current.error?`<p class="error-text" role="alert">${esc(current.error)}</p>`:''}
+    ${preview}<button class="text-button generator-back" data-action="generation-back">${generatorReturn==='blurt'?'Back to passage setup':generatorReturn==='local-ai'?'Back to local AI':'Back to my cards'}</button>` ,label,true);
+}
+async function generateMaterial() {
+  if (!generatorOpen || !generator || generator.busy) return;
+  captureGenerationFields();
+  const current = generator;
+  const input = {topic:current.topic.trim(), source:current.source.trim(), difficulty:current.difficulty, ...(current.kind==='cards'?{count:current.count}:{})};
+  if (!input.topic && !input.source) { current.error = 'Add a topic or some notes to generate from.'; renderGenerator(); return; }
+  cancelRequest(); const controller = new AbortController(); activeRequest = controller;
+  current.busy = true; current.error = ''; current.notice = ''; renderGenerator();
+  try {
+    const result = await generate(current.kind, input, controller.signal);
+    if (!generatorOpen || generator !== current || activeRequest !== controller) return;
+    current.result = result;
+    if (current.kind === 'cards') current.cards = result.cards.map(card=>({...card,selected:true}));
+    else { current.title = result.title; current.passage = result.source; }
+    current.notice = 'Your draft is ready to review. Nothing has been added to your saved practice yet.';
+  } catch (error) {
+    if (!generatorOpen || generator !== current || activeRequest !== controller) return;
+    if (error.name !== 'AbortError') current.error = error.message;
+  }
+  if (generatorOpen && generator === current && activeRequest === controller) {
+    activeRequest = null; current.busy = false; renderGenerator();
+    if (current.result && !current.error) requestAnimationFrame(()=>{
+      if (generatorOpen && generator === current) modalRoot.querySelector('.generation-preview')?.scrollIntoView({block:'start',behavior:'smooth'});
+    });
+  }
+}
+function cancelGeneration() {
+  if (!generatorOpen || !generator?.busy) return;
+  cancelRequest(); generator.notice = 'Generation cancelled. Your request and any earlier draft are still here.'; renderGenerator();
+}
+function backFromGenerator() {
+  if (!generatorOpen) return;
+  captureGenerationFields(); cancelRequest(); generatorOpen = false;
+  if (generatorReturn === 'blurt') renderBlurtSetup();
+  else if (generatorReturn === 'local-ai') localAI();
+  else { closeModal(); setTab('cards'); }
+}
+function configureGenerator() {
+  if (!generatorOpen || !generator) return;
+  captureGenerationFields();
+  generationResume = {kind:generator.kind, exercise, returnTo:generatorReturn};
+  localAI();
+}
+function generationMetadata(result) {
+  return {model:result.model, provider:result.provider, at:result.at, grounding:result.grounding};
+}
+function saveGeneratedCards() {
+  if (!generatorOpen || generator?.kind !== 'cards' || !generator.result || generator.busy) return;
+  captureGenerationFields();
+  const selected = generator.cards.filter(card=>card.selected).map(card=>({...card, question:card.question.trim(), answer:card.answer.trim()}));
+  if (!selected.length) { generator.error = 'Select at least one card to add.'; renderGenerator(); return; }
+  if (selected.some(card=>!card.question || card.question.length>1000 || !card.answer || card.answer.length>8000)) {
+    generator.error = 'Give each selected card a question and answer within the field limits.'; renderGenerator(); return;
+  }
+  if (new Set(selected.map(card=>card.question.replace(/\s+/gu,' ').toLowerCase())).size !== selected.length) {
+    generator.error = 'Two selected cards have the same question. Edit one or deselect it before saving.'; renderGenerator(); return;
+  }
+  const candidate = structuredClone(state), iso = now().toISOString();
+  candidate.cards.unshift(...selected.map(card=>({id:uid(), question:card.question, answer:card.answer, box:1, dueAt:iso, createdAt:iso, reviewCount:0, generation:generationMetadata(generator.result)})));
+  if (!commit(candidate)) { generator.error = 'The cards could not be saved. Your edited draft is still here.'; renderGenerator(); return; }
+  delete generationDrafts.cards; generatorOpen = false; generator = null;
+  closeModal(); setTab('cards'); toast(`${selected.length} ${selected.length===1?'card':'cards'} added, ready for review.`);
+}
+function useGeneratedPassage() {
+  if (!generatorOpen || generator?.kind !== 'blurt' || !generator.result || generator.busy) return;
+  captureGenerationFields();
+  const title = generator.title.trim(), source = generator.passage.trim();
+  if (!title || title.length>120 || !source || source.length>6000) {
+    generator.error = 'Give your passage a title and text within the field limits.'; renderGenerator(); return;
+  }
+  customTitle = title; customSource = source; customGeneration = generationMetadata(generator.result); sourceMode = 'custom';
+  delete generationDrafts.blurt; generatorOpen = false; generator = null;
+  renderBlurtSetup(); studyBlurt();
 }
 async function generatePack() {
   if(packBusy)return;generationCount=Number(document.querySelector('#pack-size')?.value)||8;packBusy=true;imageJob={status:'queued',completed:0,total:generationCount};renderLocalAI();
@@ -145,7 +404,7 @@ function practiceView() {
 function cardsView() {
   const dueIDs=new Set(dueCards(state).map(c=>c.id));
   const cards=state.cards.filter(c=>filter==='all'||(filter==='due'&&dueIDs.has(c.id))||(filter==='settled'&&c.box>=3));
-  return `${headline('YOUR KNOWLEDGE, REVISITED','My cards.','Small questions. Useful things to keep.',`<button class="button" data-action="add-card">${icon('plus')} Add card</button>`)}<div class="cards-toolbar"><div class="filter-row">${[['all',`All ${state.cards.length}`],['due',`Due ${dueIDs.size}`],['settled','Box 3–5']].map(([id,label])=>`<button class="chip ${filter===id?'active':''}" data-action="filter" data-value="${id}">${label}</button>`).join('')}</div>${dueIDs.size?'<button class="button secondary small" data-action="open-mode" data-kind="review">Review due</button>':''}</div>${cards.length?`<div class="cards-list">${cards.map(c=>`<article class="knowledge-card"><div class="card-meta"><span class="tag">BOX ${c.box} OF 5</span>${dueIDs.has(c.id)?'<span class="tag due">Due now</span>':''}</div><h3>${esc(c.question)}</h3><p>${esc(c.answer)}</p><div class="card-actions"><span>${dueIDs.has(c.id)?'Ready to revisit':`Next: ${esc(new Date(c.dueAt).toLocaleDateString(undefined,{day:'numeric',month:'short'}))}`}</span><button class="text-button" data-action="edit-card" data-id="${esc(c.id)}" aria-label="Edit ${esc(c.question)}">Edit</button></div></article>`).join('')}</div>`:`<section class="panel empty">${modeIcon('review')}<h3>${filter==='all'?'Start with one useful question.':'No cards here yet.'}</h3><p>${filter==='due'?'Your cards will return when their next review is due.':filter==='settled'?'Cards move forward as you recall them successfully.':'Add something you would like to remember.'}</p><button class="button secondary" data-action="add-card">Add a card</button></section>`}<div class="inline-notice">${icon('info')}<span>Six sample cards help you get started. Add your own, edit any answer, or remove a card you don’t need. Reviews use five Leitner boxes.</span></div>`;
+  return `${headline('YOUR KNOWLEDGE, REVISITED','My cards.','Small questions. Useful things to keep.',`<div class="page-actions"><button class="button secondary" data-action="generate-cards">Generate with AI</button><button class="button" data-action="add-card">${icon('plus')} Add card</button></div>`)}<div class="cards-toolbar"><div class="filter-row">${[['all',`All ${state.cards.length}`],['due',`Due ${dueIDs.size}`],['settled','Box 3–5']].map(([id,label])=>`<button class="chip ${filter===id?'active':''}" data-action="filter" data-value="${id}">${label}</button>`).join('')}</div>${dueIDs.size?'<button class="button secondary small" data-action="open-mode" data-kind="review">Review due</button>':''}</div>${cards.length?`<div class="cards-list">${cards.map(c=>`<article class="knowledge-card"><div class="card-meta"><span class="tag">BOX ${c.box} OF 5</span>${dueIDs.has(c.id)?'<span class="tag due">Due now</span>':''}</div><h3>${esc(c.question)}</h3><p>${esc(c.answer)}</p>${typeof c.generation?.model==='string'?`<p class="field-help generated-by">Drafted with ${esc(c.generation.model)}</p>`:''}<div class="card-actions"><span>${dueIDs.has(c.id)?'Ready to revisit':`Next: ${esc(new Date(c.dueAt).toLocaleDateString(undefined,{day:'numeric',month:'short'}))}`}</span><button class="text-button" data-action="edit-card" data-id="${esc(c.id)}" aria-label="Edit ${esc(c.question)}">Edit</button></div></article>`).join('')}</div>`:`<section class="panel empty">${modeIcon('review')}<h3>${filter==='all'?'Start with one useful question.':'No cards here yet.'}</h3><p>${filter==='due'?'Your cards will return when their next review is due.':filter==='settled'?'Cards move forward as you recall them successfully.':'Add something you would like to remember.'}</p><button class="button secondary" data-action="add-card">Add a card</button></section>`}<div class="inline-notice">${icon('info')}<span>Six sample cards help you get started. Add your own, edit any answer, or remove a card you don’t need. Reviews use five Leitner boxes.</span></div>`;
 }
 function historyMarkup(s) {
   const description=s.kind==='kim'?`${s.objectCount || s.total} objects · ${Math.round(s.observationSeconds || 0)}s viewing`:s.kind==='review'?`${s.total} ${s.total===1?'card':'cards'} · ${s.reviews?.some(r=>r.method==='ai')?'includes AI grades':'self-checked'}`:s.assessment?'Assessed by local AI':'Checked against the source';
@@ -161,27 +420,43 @@ function render() { navigation(); app.innerHTML=({today:todayView,practice:pract
 function setTab(value) { tab=value; location.hash=value; render(); window.scrollTo({top:0,behavior:'instant'}); }
 window.addEventListener('hashchange',()=>{const value=location.hash.slice(1);if(['today','practice','cards','progress'].includes(value)&&value!==tab){tab=value;render();window.scrollTo(0,0);}});
 
-function sheet(content,label='Recall exercise') {
+function sheet(content,label='Recall exercise',preserveFocus=false) {
+  const previousModal = modalRoot.querySelector('.modal');
+  const keepPosition = preserveFocus && previousModal?.getAttribute('aria-label') === label;
+  const scrollTop = keepPosition ? previousModal.scrollTop : 0;
+  const focused = keepPosition && modalRoot.contains(document.activeElement) ? document.activeElement : null;
+  const focus = focused ? {id:focused.id, action:focused.dataset.action, item:focused.dataset.id, start:focused.selectionStart, end:focused.selectionEnd} : null;
   if (!modalRoot.innerHTML) lastFocus=document.activeElement;
   modalRoot.innerHTML=`<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true" aria-label="${esc(label)}"><div class="modal-top"><span class="eyebrow">${exercise?.daily?'YOUR DAILY PRACTICE':'A MOMENT TO REMEMBER'}</span><button class="icon-button" data-action="close-modal" aria-label="Close ${esc(label)}">${icon('close')}</button></div><div class="modal-body">${exercise?.daily?`<div class="daily-banner" aria-label="Exercise ${exercise.dailyStep+1} of 3">${[0,1,2].map(i=>`<span class="${i<=exercise.dailyStep?'active':''}"></span>`).join('')}</div>`:''}${content}</div></section></div>`;
   document.body.style.overflow='hidden';
   document.querySelector('.app-shell').inert=true;
   document.querySelector('.bottom-nav').inert=true;
-  requestAnimationFrame(()=>(modalRoot.querySelector('[autofocus]') || modalRoot.querySelector('.icon-button'))?.focus());
+  const renderedModal = modalRoot.querySelector('.modal');
+  requestAnimationFrame(()=>{
+    if (modalRoot.querySelector('.modal') !== renderedModal) return;
+    const candidate = focus?.id ? document.getElementById(focus.id) : focus?.action ? [...modalRoot.querySelectorAll('[data-action]')].find(el=>el.dataset.action===focus.action && el.dataset.id===focus.item) : null;
+    const retained = candidate && !candidate.disabled ? candidate : null;
+    const target = retained || modalRoot.querySelector('[autofocus]') || modalRoot.querySelector('.icon-button');
+    target?.focus({preventScroll:keepPosition});
+    if (retained && Number.isInteger(focus.start) && typeof retained.setSelectionRange==='function') {
+      try { retained.setSelectionRange(focus.start,focus.end); } catch {}
+    }
+    if (keepPosition) renderedModal.scrollTop = scrollTop;
+  });
 }
 function closeModal() {
   if(editingCard && exercise?.phase==='result'){editingCard=false;editorId=null;if(exercise.kind==='blurt')renderBlurtResult();else if(exercise.kind==='review')renderReview();return;}
-  cancelRequest();clearTimeout(imagePoll);aiPanelOpen=false;clearInterval(interval);interval=null;modalRoot.innerHTML='';document.body.style.overflow='';document.querySelector('.app-shell').inert=false;document.querySelector('.bottom-nav').inert=false;exercise=null;editorId=null;editingCard=false;render();lastFocus?.focus?.();
+  captureGenerationFields();cancelRequest();generatorOpen=false;generationResume=null;clearTimeout(imagePoll);aiPanelOpen=false;clearInterval(interval);interval=null;modalRoot.innerHTML='';document.body.style.overflow='';document.querySelector('.app-shell').inert=false;document.querySelector('.bottom-nav').inert=false;exercise=null;editorId=null;editingCard=false;render();lastFocus?.focus?.();
 }
 function errorInSheet(message) {let el=modalRoot.querySelector('.error-text');if(!el){el=document.createElement('p');el.className='error-text';el.setAttribute('role','alert');modalRoot.querySelector('.modal-body')?.append(el);}el.textContent=message;}
 function modeHeading(kind,sub) {return `<div class="mode-heading">${modeIcon(kind)}<div><h2>${titles[kind]}</h2><p>${sub || subtitles[kind]}</p></div></div>`;}
 function openMode(kind,daily=false,dailyStep=0) {
-  cancelRequest();aiPanelOpen=false;clearTimeout(imagePoll);
+  cancelRequest();generatorOpen=false;generationResume=null;aiPanelOpen=false;clearTimeout(imagePoll);
   clearInterval(interval);interval=null;
   exercise={kind,phase:'setup',daily,dailyStep,startedAt:Date.now(),id:uid()};
   if(kind==='kim'){exercise.count=state.settings.objectCount;exercise.seconds=state.settings.observationSeconds;exercise.imagePackId=state.settings.kimImagePackId||'';renderKimSetup();}
   if(kind==='review'){exercise.queue=dueCards(state).map(c=>c.id);exercise.index=0;exercise.graded=0;exercise.correct=0;exercise.revealed=false;exercise.phase='review';renderReview();}
-  if(kind==='blurt'){sourceMode='sample';selectedSample=SAMPLE_PASSAGES[0].id;customSource='';customTitle='';renderBlurtSetup();}
+  if(kind==='blurt'){sourceMode='sample';selectedSample=SAMPLE_PASSAGES[0].id;customSource='';customTitle='';customGeneration=null;renderBlurtSetup();}
 }
 function nextDailyOrClose() {if(exercise?.daily&&exercise.dailyStep<2){const step=exercise.dailyStep+1;openMode(['kim','review','blurt'][step],true,step);}else{const finished=exercise?.daily;closeModal();if(finished)toast('Your daily practice is complete. Nicely done.');}}
 function endButton(label='Done') {return `<button class="button wide" data-action="exercise-next">${exercise?.daily&&exercise.dailyStep<2?'Continue daily practice':label}</button>`;}
@@ -299,18 +574,18 @@ function gradeReview(remembered,method='manual') {
 
 function savedPassages() { return [...new Map([...state.sessions].reverse().filter(s=>s.kind==='blurt' && s.source).map(s=>[s.source,s])).values()]; }
 function renderBlurtSetup() {
-  sheet(`${modeHeading('blurt')}<p class="lead">Read a short passage. Hide it, reconstruct it in your own words, then check what you remembered.</p><div class="source-switch" role="group" aria-label="Passage source"><button class="${sourceMode==='sample'?'active':''}" data-action="blurt-source" data-value="sample">Try a sample</button><button class="${sourceMode==='custom'?'active':''}" data-action="blurt-source" data-value="custom">Use my own</button></div><form id="blurt-setup-form">${sourceMode==='sample'?`<div class="form-group"><label for="sample-select">Choose a passage</label><select class="field" id="sample-select"><optgroup label="Samples">${SAMPLE_PASSAGES.map(s=>`<option value="${s.id}" ${s.id===selectedSample?'selected':''}>${esc(s.title)}</option>`).join('')}</optgroup>${savedPassages().length?`<optgroup label="Your past passages">${savedPassages().map(s=>`<option value="saved:${esc(s.id)}">${esc(s.title)}</option>`).join('')}</optgroup>`:''}</select><p class="field-help">Short passages with key points to check afterwards.</p></div>`:`<div class="form-group"><label for="blurt-title">A title for your passage</label><input id="blurt-title" class="field" placeholder="Something I want to remember" maxlength="100" value="${esc(customTitle)}"></div><div class="form-group"><label for="blurt-source-text">Your source text</label><textarea id="blurt-source-text" class="field" rows="5" placeholder="Paste a short paragraph or two…" maxlength="15000" required>${esc(customSource)}</textarea><p class="field-help">The passage and recall are saved in this browser. Choosing AI assessment sends them to your configured local model.</p></div>`}<div class="button-row"><button type="submit" class="button">Read the passage</button></div></form>`,'Prepare a blurt session');
+  sheet(`${modeHeading('blurt')}<p class="lead">Read a short passage. Hide it, reconstruct it in your own words, then check what you remembered.</p><div class="source-switch" role="group" aria-label="Passage source"><button class="${sourceMode==='sample'?'active':''}" data-action="blurt-source" data-value="sample">Try a sample</button><button class="${sourceMode==='custom'?'active':''}" data-action="blurt-source" data-value="custom">Use my own</button><button data-action="generate-blurt">Generate with AI</button></div><form id="blurt-setup-form">${sourceMode==='sample'?`<div class="form-group"><label for="sample-select">Choose a passage</label><select class="field" id="sample-select"><optgroup label="Samples">${SAMPLE_PASSAGES.map(s=>`<option value="${s.id}" ${s.id===selectedSample?'selected':''}>${esc(s.title)}</option>`).join('')}</optgroup>${savedPassages().length?`<optgroup label="Your past passages">${savedPassages().map(s=>`<option value="saved:${esc(s.id)}" ${selectedSample===`saved:${s.id}`?'selected':''}>${esc(s.title)}</option>`).join('')}</optgroup>`:''}</select><p class="field-help">Short passages with key points to check afterwards.</p></div>`:`<div class="form-group"><label for="blurt-title">A title for your passage</label><input id="blurt-title" class="field" placeholder="Something I want to remember" maxlength="120" value="${esc(customTitle)}"></div><div class="form-group"><label for="blurt-source-text">Your source text</label><textarea id="blurt-source-text" class="field" rows="5" placeholder="Paste a short paragraph or two…" maxlength="15000" required>${esc(customSource)}</textarea><p class="field-help">The passage and recall are saved in this browser. Choosing AI assessment sends them to your configured local model.</p></div>`}<div class="button-row"><button type="submit" class="button">Read the passage</button></div></form>`,'Prepare a blurt session');
 }
 function studyBlurt() {
   if(exercise?.kind!=='blurt'||exercise.phase!=='setup')return;
   if(sourceMode==='sample'){
     const selected=document.querySelector('#sample-select').value;
     const previous=selected.startsWith('saved:') ? state.sessions.find(s=>s.id===selected.slice(6)) : null;
-    const passage=previous ? {title:previous.title,text:previous.source,points:[]} : SAMPLE_PASSAGES.find(p=>p.id===selected);
+    const passage=previous ? {title:previous.title,text:previous.source,points:[],...(previous.generation?{generation:previous.generation}:{})} : SAMPLE_PASSAGES.find(p=>p.id===selected);
     if(!passage){errorInSheet('That passage is no longer available. Choose another one.');return;}exercise.passage={...passage};
   }else{
     const text=document.querySelector('#blurt-source-text').value.trim();if(!text){errorInSheet('Add a passage to practise with.');return;}
-    exercise.passage={title:document.querySelector('#blurt-title').value.trim()||'My passage',text,points:[]};
+    exercise.passage={title:document.querySelector('#blurt-title').value.trim()||'My passage',text,points:[],...(customGeneration?{generation:customGeneration}:{})};
   }
   exercise.phase='study';
   sheet(`${modeHeading('blurt','Read for meaning. Notice how the ideas connect.')}<h3>${esc(exercise.passage.title)}</h3><div class="passage">${esc(exercise.passage.text)}</div><p class="field-help" style="margin-top:15px">Take the time you need. The next step hides this passage.</p><div class="button-row"><button class="button" data-action="blurt-hide">Hide it and recall</button></div>`,'Read your passage');
@@ -348,7 +623,7 @@ function saveBlurt() {
   if(exercise?.kind!=='blurt'||exercise.phase!=='compare')return;
   captureBlurtNotes();cancelRequest();exercise.isAssessing=false;
   const checked=(exercise.checkedPoints||[]).map(i=>exercise.passage.points[i]);
-  const session={id:exercise.id,kind:'blurt',at:now().toISOString(),title:exercise.passage.title,source:exercise.passage.text,recall:exercise.recall,keyPoints:checked,note:exercise.gap,assessmentMethod:exercise.assessment?'ai':'manual',...(exercise.assessment?{assessment:exercise.assessment}:{}),minutes:(Date.now()-exercise.startedAt)/60000};
+  const session={id:exercise.id,kind:'blurt',at:now().toISOString(),title:exercise.passage.title,...(exercise.passage.generation?{generation:exercise.passage.generation}:{}),source:exercise.passage.text,recall:exercise.recall,keyPoints:checked,note:exercise.gap,assessmentMethod:exercise.assessment?'ai':'manual',...(exercise.assessment?{assessment:exercise.assessment}:{}),minutes:(Date.now()-exercise.startedAt)/60000};
   const candidate=structuredClone(state);candidate.sessions.push(session);if(!commit(candidate)){renderBlurtCompare();errorInSheet('Your recall could not be saved. It is still shown here.');return;}
   exercise.phase='result';renderBlurtResult();
 }
@@ -377,13 +652,13 @@ function sessionDetail(id) {
 }
 function reusePassage(id) {
   const s=state.sessions.find(item=>item.id===id);if(!s?.source)return;
-  exercise={kind:'blurt',phase:'study',daily:false,dailyStep:0,startedAt:Date.now(),id:uid(),passage:{title:s.title,text:s.source,points:[]}};
+  exercise={kind:'blurt',phase:'study',daily:false,dailyStep:0,startedAt:Date.now(),id:uid(),passage:{title:s.title,text:s.source,points:[],...(s.generation?{generation:s.generation}:{})}};
   sheet(`${modeHeading('blurt','Revisit something you have practised.')}<h2>Try recalling it first.</h2><p class="lead">${esc(s.title)}</p><p class="exercise-help">The source stays hidden for this attempt. Reconstruct what you remember, then compare it with the original.</p><div class="button-row"><button class="button" data-action="blurt-hide">Recall without rereading</button></div>`,'Revisit a passage');
 }
 
 function about() {
-  cancelRequest();aiPanelOpen=false;exercise=null;
-  sheet(`<div class="about-brand"><img src="./icon.svg" width="48" height="48" alt=""><h2>recall.</h2></div><div class="about-copy"><p>A small daily practice in noticing, retrieving, and revisiting the things you want to remember.</p><h3>Three practices, honest feedback.</h3><p>Kim’s game checks which objects you recalled. Spaced review and blurt sessions can use a self-check or a local AI assessment. You can inspect the feedback and override card grades. Scores describe each activity; they don’t establish a general improvement in memory.</p><h3>Your data</h3><p>Recall keeps cards, passages, and practice history in this browser on this device. Optional AI assessment sends the selected source and answer to this Recall server and its configured local model. Generated image packs are saved on the server. There’s no account sync. Clearing browser data can remove it, so export a copy if you want to keep your work.</p><button class="button secondary wide" data-action="export">${icon('download')} Export my data</button><button class="button secondary wide" style="margin-top:12px" data-action="local-ai">Set up local AI</button><h3>Built around established methods</h3><ul><li><a href="https://www.scouts.org.uk/activities/play-kims-game/" target="_blank" rel="noopener">Kim’s game: observation and recall</a></li><li><a href="https://www.psychologicalscience.org/journals/psychological-science/j.1467-9280.2006.01693.x/" target="_blank" rel="noopener">Retrieval practice and later retention</a></li><li><a href="https://pubmed.ncbi.nlm.nih.gov/19076480/" target="_blank" rel="noopener">Spacing practice over time</a></li></ul><h3>Make it useful to you</h3><p>Add your own questions and passages. A little practice with things you care about makes each session more useful.</p></div>`,'About Recall');
+  cancelRequest();generatorOpen=false;aiPanelOpen=false;exercise=null;
+  sheet(`<div class="about-brand"><img src="./icon.svg" width="48" height="48" alt=""><h2>recall.</h2></div><div class="about-copy"><p>A small daily practice in noticing, retrieving, and revisiting the things you want to remember.</p><h3>Three practices, honest feedback.</h3><p>Kim’s game checks which objects you recalled. Spaced review and blurt sessions can use a self-check or a local AI assessment. You can inspect the feedback and override card grades. Scores describe each activity; they don’t establish a general improvement in memory.</p><h3>Your data</h3><p>Recall keeps cards, passages, and practice history in this browser on this device. Optional local AI sends your chosen topic, notes, reference, or answer to this Recall server and its configured local model. Generated image packs are saved on the server. There’s no account sync. Clearing browser data can remove it, so export a copy if you want to keep your work.</p><button class="button secondary wide" data-action="export">${icon('download')} Export my data</button><button class="button secondary wide" style="margin-top:12px" data-action="local-ai">Set up local AI</button><h3>Built around established methods</h3><ul><li><a href="https://www.scouts.org.uk/activities/play-kims-game/" target="_blank" rel="noopener">Kim’s game: observation and recall</a></li><li><a href="https://www.psychologicalscience.org/journals/psychological-science/j.1467-9280.2006.01693.x/" target="_blank" rel="noopener">Retrieval practice and later retention</a></li><li><a href="https://pubmed.ncbi.nlm.nih.gov/19076480/" target="_blank" rel="noopener">Spacing practice over time</a></li></ul><h3>Make it useful to you</h3><p>Add your own questions and passages. A little practice with things you care about makes each session more useful.</p></div>`,'About Recall');
 }
 function exportData() {const blob=new Blob([JSON.stringify(state,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=`recall-backup-${localDateKey()}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(url),2000);toast('Your practice data has been exported.');}
 
@@ -394,6 +669,14 @@ document.addEventListener('click',event=>{
     case 'about':about();break;
     case 'local-ai':localAI();break;
     case 'refresh-ai':refreshAI();break;
+    case 'ollama-models':findOllamaModels();break;
+    case 'generate-cards':openGenerator('cards');break;
+    case 'generate-blurt':openGenerator('blurt');break;
+    case 'generation-back':backFromGenerator();break;
+    case 'generation-configure':configureGenerator();break;
+    case 'cancel-generation':cancelGeneration();break;
+    case 'save-generated-cards':saveGeneratedCards();break;
+    case 'use-generated-passage':useGeneratedPassage();break;
     case 'generate-pack':generatePack();break;
     case 'toggle-image':toggleImage(id);break;
     case 'daily':openMode('kim',true,0);break;
@@ -409,7 +692,7 @@ document.addEventListener('click',event=>{
     case 'review-assess':assessReview();break;
     case 'review-accept-ai':gradeReview(exercise?.assessment?.verdict==='correct','ai');break;
     case 'review-grade':gradeReview(value==='true');break;
-    case 'blurt-source':customSource=document.querySelector('#blurt-source-text')?.value||customSource;customTitle=document.querySelector('#blurt-title')?.value||customTitle;selectedSample=document.querySelector('#sample-select')?.value||selectedSample;sourceMode=value;renderBlurtSetup();break;
+    case 'blurt-source':captureBlurtSetup();sourceMode=value;renderBlurtSetup();break;
     case 'blurt-hide':hideBlurt();break;
     case 'blurt-save':saveBlurt();break;
     case 'blurt-assess':assessBlurt();break;
@@ -426,9 +709,35 @@ document.addEventListener('click',event=>{
     case 'delete-confirm':{const next=structuredClone(state);next.cards=next.cards.filter(c=>c.id!==editorId);if(commit(next)){editingCard=false;closeModal();toast('Card deleted.');}break;}
   }
 });
-document.addEventListener('submit',event=>{if(!['kim-recall-form','blurt-setup-form','blurt-recall-form','card-form'].includes(event.target.id))return;event.preventDefault();({ 'kim-recall-form':submitKim,'blurt-setup-form':studyBlurt,'blurt-recall-form':compareBlurt,'card-form':saveCard }[event.target.id])();});
-document.addEventListener('input',event=>{if(event.target.id==='blurt-recall'){const count=event.target.value.trim().split(/\s+/).filter(Boolean).length;document.querySelector('#word-count').textContent=`${count} ${count===1?'word':'words'}`;}if(event.target.id==='review-answer'&&exercise?.kind==='review')exercise.userAnswer=event.target.value;});
-document.addEventListener('change',event=>{if(event.target.id==='kim-pack'&&exercise?.kind==='kim'&&exercise.phase==='setup'){exercise.imagePackId=event.target.value;renderKimSetup();}if(event.target.id==='pack-size')generationCount=Number(event.target.value);});
+document.addEventListener('submit',event=>{
+  const handlers = {'kim-recall-form':submitKim,'blurt-setup-form':studyBlurt,'blurt-recall-form':compareBlurt,'card-form':saveCard,'ollama-connection-form':connectOllama,'generation-form':generateMaterial};
+  const handler = handlers[event.target.id];
+  if (!handler) return;
+  event.preventDefault(); handler();
+});
+document.addEventListener('input',event=>{
+  const field = event.target;
+  if(field.id==='blurt-recall'){const count=field.value.trim().split(/\s+/).filter(Boolean).length;document.querySelector('#word-count').textContent=`${count} ${count===1?'word':'words'}`;}
+  if(field.id==='review-answer'&&exercise?.kind==='review')exercise.userAnswer=field.value;
+  if (generatorOpen) captureGenerationFields();
+  if (field.id==='blurt-title') customTitle=field.value;
+  if (field.id==='blurt-source-text') customSource=field.value;
+  if (field.id==='ollama-url' && aiPanelOpen) {
+    connectionDraft.url=field.value; connectionDraft.model=''; connectionModels=[]; connectionDirty=true;
+    connectionNotice=''; connectionError='';
+    const select=document.querySelector('#ollama-model');
+    if(select)select.innerHTML='<option value="">Find models for this server</option>';
+    const save=document.querySelector('#ollama-connect');if(save)save.disabled=true;
+  }
+});
+document.addEventListener('change',event=>{
+  const field=event.target;
+  if(field.id==='kim-pack'&&exercise?.kind==='kim'&&exercise.phase==='setup'){exercise.imagePackId=field.value;renderKimSetup();}
+  if(field.id==='pack-size')generationCount=Number(field.value);
+  if(field.id==='sample-select')selectedSample=field.value;
+  if(generatorOpen)captureGenerationFields();
+  if(field.id==='ollama-model'&&aiPanelOpen){connectionDraft.model=field.value;connectionDirty=true;connectionNotice='';connectionError='';const save=document.querySelector('#ollama-connect');if(save)save.disabled=!field.value||Boolean(connectionBusy);}
+});
 document.addEventListener('keydown',event=>{
   if(!modalRoot.innerHTML)return;
   if(event.key==='Escape'){closeModal();return;}

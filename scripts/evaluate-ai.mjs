@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createTextAI } from '../ai/text.mjs';
+import { createAIService } from '../ai/connection.mjs';
 
 const fixtureURL = new URL('../tests/fixtures/ai-evaluation.json', import.meta.url);
 const verdicts = new Set(['correct', 'partial', 'incorrect', 'uncertain']);
@@ -9,6 +9,7 @@ const safeErrors = {
   AI_NOT_CONFIGURED: 'Local AI is not configured.',
   AI_UNAVAILABLE: 'The local model server could not be reached.',
   AI_PROVIDER_ERROR: 'The local model server rejected the request.',
+  AI_MODEL_NOT_FOUND: 'The selected model is not installed on the configured server.',
   AI_INVALID_RESPONSE: 'The result failed schema or evidence checks.',
   AI_INVALID_INPUT: 'An input did not pass the application bounds.',
   AI_CONTEXT_LIMIT: 'The input exceeds the configured context allowance.',
@@ -73,7 +74,7 @@ export async function runEvaluation({ ai, cases, signal, write = console.log, no
 }
 
 async function main() {
-  const ai = createTextAI();
+  const ai = createAIService();
   const info = ai.info();
   console.log('Recall local-model sanity check');
   console.log('These short examples are a sanity check, not a validated general grading benchmark.');

@@ -1,4 +1,4 @@
-import { createTextAI } from './text.mjs';
+import { createAIService } from './connection.mjs';
 import { createImageAI } from './images.mjs';
 
 const MAX_BODY = 128 * 1024;
@@ -46,8 +46,8 @@ function readJSON(req) {
   });
 }
 
-/** HTTP boundary: the browser never supplies a model-service URL or workflow. */
-export function createAIRoutes({ textAI = createTextAI(), imageAI = createImageAI() } = {}) {
+/** Only connection setup accepts a validated local URL; practice uses the saved service. */
+export function createAIRoutes({ textAI = createAIService(), imageAI = createImageAI() } = {}) {
   let assessing = false;
   let closed = false;
   const controllers = new Set();
@@ -66,11 +66,16 @@ export function createAIRoutes({ textAI = createTextAI(), imageAI = createImageA
       const get = req.method === 'GET' || req.method === 'HEAD';
       const card = path === '/api/ai/assess-card';
       const blurt = path === '/api/ai/assess-blurt';
+      const generateCards = path === '/api/ai/generate-cards';
+      const generateBlurt = path === '/api/ai/generate-blurt';
+      const models = path === '/api/ai/models';
+      const connect = path === '/api/ai/connect';
+      const settings = path === '/api/ai/settings';
       const packs = path === '/api/images/packs';
       const job = path.match(/^\/api\/images\/jobs\/([a-zA-Z0-9_-]{1,128})$/);
       const image = path.match(/^\/api\/images\/([a-zA-Z0-9_-]{1,128})$/);
-      const isRead = path === '/api/ai/status' || packs || job || image;
-      const isWrite = card || blurt || packs;
+      const isRead = path === '/api/ai/status' || settings || packs || job || image;
+      const isWrite = card || blurt || generateCards || generateBlurt || models || connect || packs;
       if (!isRead && !isWrite) { send(404, { error: 'Not found.' }); return; }
       if (!(get && isRead) && !(req.method === 'POST' && isWrite)) {
         send(405, { error: 'Method not allowed.' }, { Allow: isRead ? (isWrite ? 'GET, HEAD, POST' : 'GET, HEAD') : 'POST' });
@@ -79,6 +84,7 @@ export function createAIRoutes({ textAI = createTextAI(), imageAI = createImageA
       try {
         if (get) {
           if (path === '/api/ai/status') { send(200, { text: textAI.info(), images: imageAI.info(), assessing }); return; }
+          if (settings) { send(200, { settings: textAI.settings() }); return; }
           if (packs) { send(200, { packs: await imageAI.listPacks() }); return; }
           if (job) {
             const result = await imageAI.getJob(job[1]);
@@ -92,17 +98,31 @@ export function createAIRoutes({ textAI = createTextAI(), imageAI = createImageA
         const input = await readJSON(req);
         if (closed) throw failure('Recall is shutting down. Your work has not been changed.', 503);
         if (packs) { send(202, { job: await imageAI.startPack({ objectIds: input.objectIds }) }); return; }
-        if (assessing) throw failure('Another assessment is running. Please try again when it finishes.', 429);
+        if (assessing) throw failure('Another local AI request is running. Please try again when it finishes.', 429);
         assessing = true;
         const controller = new AbortController();
         controllers.add(controller);
         const disconnected = () => { if (!res.writableEnded) controller.abort(); };
         res.once('close', disconnected);
         try {
-          const assessment = card
-            ? await textAI.assessCard({ question: input.question, referenceAnswer: input.referenceAnswer, userAnswer: input.userAnswer }, { signal: controller.signal })
-            : await textAI.assessBlurt({ source: input.source, userAnswer: input.userAnswer }, { signal: controller.signal });
-          send(200, { assessment });
+          const options = { signal: controller.signal };
+          if (models) {
+            send(200, await textAI.listModels({ url: input.url }, options));
+          } else if (connect) {
+            send(200, await textAI.connect({ url: input.url, model: input.model }, options));
+          } else if (generateCards || generateBlurt) {
+            const generationInput = { topic: input.topic, source: input.source, difficulty: input.difficulty };
+            if (generateCards) generationInput.count = input.count;
+            const generation = generateCards
+              ? await textAI.generateCards(generationInput, options)
+              : await textAI.generateBlurt(generationInput, options);
+            send(200, { generation });
+          } else {
+            const assessment = card
+              ? await textAI.assessCard({ question: input.question, referenceAnswer: input.referenceAnswer, userAnswer: input.userAnswer }, options)
+              : await textAI.assessBlurt({ source: input.source, userAnswer: input.userAnswer }, options);
+            send(200, { assessment });
+          }
         } finally {
           assessing = false;
           controllers.delete(controller);
